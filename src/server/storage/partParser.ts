@@ -1,6 +1,9 @@
 /**
- * Part Parser - Parse OpenCode part JSON files (lazy loading)
- * Reads from ~/.local/share/opencode/storage/part/{partID}.json
+ * Part Parser - Parse OpenCode part data (lazy loading)
+ * 
+ * Supports two storage backends:
+ * 1. SQLite (OpenCode v1.2+): Reads from ~/.local/share/opencode/opencode.db
+ * 2. Flat files (legacy): Reads from ~/.local/share/opencode/storage/part/{partID}.json
  * 
  * IMPORTANT: With 25,748+ part files, this parser uses lazy loading.
  * Only load individual part files on demand, never read all at once.
@@ -11,6 +14,7 @@ import { join } from "node:path";
 import type { PartMeta, ToolCallSummary } from "../../shared/types";
 import { getStoragePath } from "./sessionParser";
 import { listMessages } from "./messageParser";
+import { getPartSqlite, getPartsForSessionSqlite } from "./sqliteStorage";
 
 interface PartStateJSON {
   status?: string;
@@ -121,14 +125,21 @@ export async function parsePart(filePath: string): Promise<PartMeta | null> {
 
 /**
  * Get a specific part by partID (lazy loading)
- * @param partID - Part ID
- * @param storagePath - Optional custom storage path (defaults to XDG path)
- * @returns PartMeta or null if not found
+ * Tries SQLite first, falls back to flat files.
  */
 export async function getPart(
   partID: string,
   storagePath?: string
 ): Promise<PartMeta | null> {
+  // Try SQLite first
+  if (!storagePath) {
+    const sqliteResult = getPartSqlite(partID);
+    if (sqliteResult !== null) {
+      return sqliteResult;
+    }
+  }
+
+  // Fallback to flat files
   const basePath = storagePath || getStoragePath();
   const filePath = join(
     basePath,
@@ -428,10 +439,23 @@ export function generateActivityMessage(
   return null;
 }
 
+/**
+ * Get all parts for a session.
+ * Tries SQLite first (single indexed query), falls back to flat file traversal.
+ */
 export async function getPartsForSession(
   sessionID: string,
   storagePath?: string
 ): Promise<PartMeta[]> {
+  // Try SQLite first — much faster than traversing message dirs
+  if (!storagePath) {
+    const sqliteResult = getPartsForSessionSqlite(sessionID);
+    if (sqliteResult !== null) {
+      return sqliteResult;
+    }
+  }
+
+  // Fallback to flat files
   const basePath = storagePath || getStoragePath();
   const messages = await listMessages(sessionID, storagePath);
   const parts: PartMeta[] = [];

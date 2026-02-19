@@ -1,12 +1,18 @@
 /**
- * Message Parser - Parse OpenCode message JSON files
- * Reads from ~/.local/share/opencode/storage/message/{sessionID}/{messageID}.json
+ * Message Parser - Parse OpenCode message data
+ * 
+ * Supports two storage backends:
+ * 1. SQLite (OpenCode v1.2+): Reads from ~/.local/share/opencode/opencode.db
+ * 2. Flat files (legacy): Reads from ~/.local/share/opencode/storage/message/{sessionID}/{messageID}.json
+ * 
+ * SQLite is tried first; falls back to flat files if unavailable.
  */
 
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { MessageMeta } from "../../shared/types";
 import { getStoragePath } from "./sessionParser";
+import { listMessagesSqlite } from "./sqliteStorage";
 
 /**
  * Internal JSON structure from OpenCode storage
@@ -110,14 +116,21 @@ export async function getMessage(
 
 /**
  * List all messages for a given session
- * @param sessionID - Session ID to filter by
- * @param storagePath - Optional custom storage path (defaults to XDG path)
- * @returns Array of MessageMeta (empty array if directory doesn't exist)
+ * Tries SQLite first, falls back to flat files.
  */
 export async function listMessages(
   sessionID: string,
   storagePath?: string
 ): Promise<MessageMeta[]> {
+  // Try SQLite first
+  if (!storagePath) {
+    const sqliteResult = listMessagesSqlite(sessionID);
+    if (sqliteResult !== null) {
+      return sqliteResult;
+    }
+  }
+
+  // Fallback to flat files
   const basePath = storagePath || getStoragePath();
   const messageDir = join(basePath, "opencode", "storage", "message", sessionID);
 

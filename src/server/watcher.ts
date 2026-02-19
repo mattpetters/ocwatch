@@ -1,23 +1,32 @@
 /**
  * Watcher - File system watcher for OpenCode storage directories
- * Uses fs.watch() to detect changes and trigger cache invalidation
+ * 
+ * Supports two change detection mechanisms:
+ * 1. SQLite WAL polling (OpenCode v1.2+): Polls the WAL file for size changes
+ * 2. fs.watch (legacy): Watches flat-file storage directories for JSON changes
+ * 
+ * Both mechanisms can run simultaneously for hybrid installations.
  */
 
 import { watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { getStoragePath } from "./storage/sessionParser";
+import { hasSqliteDb, hasDbChanged } from "./storage/sqliteStorage";
 
 export interface WatcherOptions {
   storagePath?: string;
   projectPath?: string;
   debounceMs?: number;
+  sqlitePollIntervalMs?: number;
 }
 
 export class Watcher extends EventEmitter {
   private watchers: FSWatcher[] = [];
   private debounceTimer: Timer | null = null;
+  private sqlitePollTimer: Timer | null = null;
   private readonly debounceMs: number;
+  private readonly sqlitePollIntervalMs: number;
   private readonly storagePath: string;
   private readonly projectPath: string;
   private isRunning: boolean = false;
@@ -27,6 +36,7 @@ export class Watcher extends EventEmitter {
     this.storagePath = options.storagePath || getStoragePath();
     this.projectPath = options.projectPath || process.cwd();
     this.debounceMs = options.debounceMs || 100;
+    this.sqlitePollIntervalMs = options.sqlitePollIntervalMs || 2000;
   }
 
   start(): void {
@@ -36,6 +46,29 @@ export class Watcher extends EventEmitter {
 
     this.isRunning = true;
 
+    // Start SQLite WAL polling if database exists
+    if (hasSqliteDb()) {
+      this.startSqlitePolling();
+    }
+
+    // Also start flat-file watchers (for hybrid/legacy support)
+    this.startFileWatchers();
+
+    this.emit("started");
+  }
+
+  private startSqlitePolling(): void {
+    // Prime the initial state so the first poll doesn't trigger a false positive
+    hasDbChanged();
+
+    this.sqlitePollTimer = setInterval(() => {
+      if (hasDbChanged()) {
+        this.emitDebouncedChange("sqlite-poll", "opencode.db");
+      }
+    }, this.sqlitePollIntervalMs);
+  }
+
+  private startFileWatchers(): void {
     const sessionDir = join(this.storagePath, "opencode", "storage", "session");
     const messageDir = join(this.storagePath, "opencode", "storage", "message");
 
@@ -88,12 +121,24 @@ export class Watcher extends EventEmitter {
       } catch {
         // project watcher may fail on unsupported environments
       }
-
-      this.emit("started");
     } catch (error) {
-      this.emit("error", error);
-      this.isRunning = false;
+      // File watchers failed — SQLite polling may still work
+      if (!hasSqliteDb()) {
+        this.emit("error", error);
+        this.isRunning = false;
+      }
     }
+  }
+
+  private emitDebouncedChange(eventType: string, filename: string): void {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+
+    this.debounceTimer = setTimeout(() => {
+      this.emit("change", { eventType, filename });
+      this.debounceTimer = null;
+    }, this.debounceMs);
   }
 
   private handleChange(eventType: string, filename: string | null): void {
@@ -105,14 +150,7 @@ export class Watcher extends EventEmitter {
       return;
     }
 
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-    }
-
-    this.debounceTimer = setTimeout(() => {
-      this.emit("change", { eventType, filename });
-      this.debounceTimer = null;
-    }, this.debounceMs);
+    this.emitDebouncedChange(eventType, filename);
   }
 
   private handleProjectChange(eventType: string, filename: string | null): void {
@@ -139,6 +177,11 @@ export class Watcher extends EventEmitter {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+
+    if (this.sqlitePollTimer) {
+      clearInterval(this.sqlitePollTimer);
+      this.sqlitePollTimer = null;
     }
 
     for (const watcher of this.watchers) {

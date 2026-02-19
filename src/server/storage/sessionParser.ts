@@ -1,12 +1,18 @@
 /**
- * Session Parser - Parse OpenCode session JSON files
- * Reads from ~/.local/share/opencode/storage/session/{projectID}/{sessionID}.json
+ * Session Parser - Parse OpenCode session data
+ * 
+ * Supports two storage backends:
+ * 1. SQLite (OpenCode v1.2+): Reads from ~/.local/share/opencode/opencode.db
+ * 2. Flat files (legacy): Reads from ~/.local/share/opencode/storage/session/{projectID}/{sessionID}.json
+ * 
+ * SQLite is tried first; falls back to flat files if unavailable.
  */
 
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type { SessionMetadata } from "../../shared/types";
+import { hasSqliteDb, listAllSessionsSqlite, listProjectsSqlite, getSessionSqlite } from "./sqliteStorage";
 
 /**
  * Internal JSON structure from OpenCode storage
@@ -36,6 +42,10 @@ export function getStoragePath(): string {
 }
 
 export async function checkStorageExists(): Promise<boolean> {
+  // SQLite DB counts as valid storage
+  if (hasSqliteDb()) {
+    return true;
+  }
   try {
     const basePath = getStoragePath();
     const storagePath = join(basePath, "opencode", "storage");
@@ -138,12 +148,19 @@ export async function listSessions(
 
 /**
  * List all project IDs from the session storage
- * @param storagePath - Optional custom storage path (defaults to XDG path)
- * @returns Array of project IDs (empty array if directory doesn't exist)
+ * Tries SQLite first, falls back to flat files.
  */
 export async function listProjects(
   storagePath?: string
 ): Promise<string[]> {
+  // Try SQLite first
+  if (!storagePath) {
+    const sqliteResult = listProjectsSqlite();
+    if (sqliteResult !== null) {
+      return sqliteResult;
+    }
+  }
+
   const basePath = storagePath || getStoragePath();
   const sessionBaseDir = join(basePath, "opencode", "storage", "session");
 
@@ -165,12 +182,20 @@ export async function listProjects(
 
 /**
  * List all sessions across all projects
- * @param storagePath - Optional custom storage path (defaults to XDG path)
- * @returns Array of SessionMetadata (empty array if directory doesn't exist)
+ * Tries SQLite first, falls back to flat files.
  */
 export async function listAllSessions(
   storagePath?: string
 ): Promise<SessionMetadata[]> {
+  // Try SQLite first
+  if (!storagePath) {
+    const sqliteResult = listAllSessionsSqlite();
+    if (sqliteResult !== null) {
+      return sqliteResult;
+    }
+  }
+
+  // Fallback to flat files
   const projectIDs = await listProjects(storagePath);
   const allResults = await Promise.all(
     projectIDs.map((projectID) => listSessions(projectID, storagePath))
